@@ -88,22 +88,33 @@ func TestGenerateLabels(t *testing.T) {
 	})
 }
 
-func TestGenerateLabelsRequestShapingForStructuredOutputIdea(t *testing.T) {
+func TestGenerateLabelsRequestShapingForStructuredOutput(t *testing.T) {
 	prevConfig := Config
 	t.Cleanup(func() {
 		Config = prevConfig
 	})
-	t.Run("OllamaUsesJsonFormatWithSchemaPromptInstructions", func(t *testing.T) {
+	t.Run("OllamaUsesStructuredOutputSchema", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Decode into a map because the serialized "think" value is a JSON boolean
-			// (the Ollama engine now disables reasoning by default), not the string form.
-			var req map[string]any
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			// Decode as a generic map because the "format" field is now a JSON
+			// object (structured output schema), not the string "json".
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 
-			assert.Equal(t, FormatJSON, req["format"])
-			assert.Contains(t, req["prompt"], "Return JSON that matches this schema:")
-			assert.NotContains(t, req, "schema", "Ollama structured schema payload is not sent yet")
-			assert.Equal(t, false, req["think"], "reasoning is disabled by default for the Ollama engine")
+			// format must be a JSON object, not the string "json".
+			formatVal, hasFormat := body["format"]
+			require.True(t, hasFormat, "expected format field in request")
+			_, isObject := formatVal.(map[string]any)
+			assert.True(t, isObject, "expected format to be a JSON object (structured output schema)")
+
+			// Schema instructions are still included in the prompt as a hint.
+			prompt, _ := body["prompt"].(string)
+			assert.Contains(t, prompt, "Return JSON that matches this schema:")
+
+			// The raw "schema" field must not appear as a separate key.
+			assert.Empty(t, body["schema"], "schema must be embedded in format, not sent separately")
+
+			// The Ollama engine disables reasoning by default.
+			assert.Equal(t, false, body["think"], "reasoning is disabled by default for the Ollama engine")
 
 			require.NoError(t, json.NewEncoder(w).Encode(ollama.Response{
 				Model:    "gemma3:4b",
@@ -116,6 +127,9 @@ func TestGenerateLabelsRequestShapingForStructuredOutputIdea(t *testing.T) {
 			Type:   ModelTypeLabels,
 			Name:   "gemma3:4b",
 			Engine: ollama.EngineName,
+			Options: &ModelOptions{
+				StructuredOutput: true,
+			},
 			Service: Service{
 				Uri:            server.URL,
 				Method:         http.MethodPost,
@@ -219,6 +233,102 @@ func TestGenerateLabelsRequestShapingForStructuredOutputIdea(t *testing.T) {
 		require.Len(t, labels, 1)
 		assert.Equal(t, "Cat", labels[0].Name)
 		assert.Equal(t, entity.SrcOpenAI, labels[0].Source)
+	})
+}
+
+func TestLabelsRetryWithoutThinking(t *testing.T) {
+	prevConfig := Config
+	t.Cleanup(func() { Config = prevConfig })
+
+	t.Run("RetriesWhenThinkingExhaustedBudget", func(t *testing.T) {
+		requestCount := 0
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestCount++
+
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+
+			if requestCount == 1 {
+				// Simulate thinking exhausting the token budget: empty response, no labels.
+				thinkVal, _ := body["think"].(bool)
+				assert.True(t, thinkVal, "first request should have think:true")
+				require.NoError(t, json.NewEncoder(w).Encode(ollama.Response{
+					Model:    "qwen3-vl:8b",
+					Response: "",
+				}))
+			} else {
+				// Retry with think:false should return real labels.
+				thinkVal, _ := body["think"].(bool)
+				assert.False(t, thinkVal, "retry request should have think:false")
+				require.NoError(t, json.NewEncoder(w).Encode(ollama.Response{
+					Model:    "qwen3-vl:8b",
+					Response: `{"labels":[{"name":"cat","confidence":0.9,"topicality":0.85}]}`,
+				}))
+			}
+		}))
+		defer server.Close()
+
+		model := &Model{
+			Type:   ModelTypeLabels,
+			Engine: ollama.EngineName,
+			Service: Service{
+				Uri:            server.URL,
+				Method:         http.MethodPost,
+				RequestFormat:  ApiFormatOllama,
+				ResponseFormat: ApiFormatOllama,
+				FileScheme:     scheme.Base64,
+				Think:          "true",
+			},
+		}
+		model.ApplyEngineDefaults()
+
+		Config = &ConfigValues{
+			Models:     Models{model},
+			Thresholds: DefaultThresholds,
+		}
+
+		labels, err := GenerateLabels(Files{samplesPath + "/cat_224.jpeg"}, media.SrcLocal, entity.SrcAuto)
+		require.NoError(t, err)
+		require.Len(t, labels, 1)
+		assert.Equal(t, "Cat", labels[0].Name)
+		assert.Equal(t, 2, requestCount, "expected two requests: initial with think:true + retry with think:false")
+	})
+
+	t.Run("NoRetryWhenThinkNotSet", func(t *testing.T) {
+		requestCount := 0
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestCount++
+			require.NoError(t, json.NewEncoder(w).Encode(ollama.Response{
+				Model:    "qwen3-vl:8b",
+				Response: "",
+			}))
+		}))
+		defer server.Close()
+
+		model := &Model{
+			Type:   ModelTypeLabels,
+			Engine: ollama.EngineName,
+			Service: Service{
+				Uri:            server.URL,
+				Method:         http.MethodPost,
+				RequestFormat:  ApiFormatOllama,
+				ResponseFormat: ApiFormatOllama,
+				FileScheme:     scheme.Base64,
+			},
+		}
+		model.ApplyEngineDefaults()
+
+		Config = &ConfigValues{
+			Models:     Models{model},
+			Thresholds: DefaultThresholds,
+		}
+
+		labels, err := GenerateLabels(Files{samplesPath + "/cat_224.jpeg"}, media.SrcLocal, entity.SrcAuto)
+		require.NoError(t, err)
+		assert.Empty(t, labels, "expected no labels when response is empty and Think is not set")
+		assert.Equal(t, 1, requestCount, "expected only one request when Think is not set")
 	})
 }
 

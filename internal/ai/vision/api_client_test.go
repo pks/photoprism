@@ -132,7 +132,9 @@ func TestPerformApiRequestOllama(t *testing.T) {
 			assert.Equal(t, "plain text", resp.Result.Caption.Text)
 		}
 	})
-	t.Run("CaptionThinkingFallback", func(t *testing.T) {
+	t.Run("ThinkingOnlyResponseProducesNoCaption", func(t *testing.T) {
+		// The Thinking field is only used for JSON label parsing (Qwen3-VL).
+		// Plain text in a Thinking-only response must not become a caption.
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.NoError(t, json.NewEncoder(w).Encode(ollama.Response{
 				Model:    "qwen3-vl:4b",
@@ -153,9 +155,7 @@ func TestPerformApiRequestOllama(t *testing.T) {
 		resp, err := PerformApiRequest(apiRequest, server.URL, http.MethodPost, "")
 		assert.NoError(t, err)
 		assert.Len(t, resp.Result.Labels, 0)
-		if assert.NotNil(t, resp.Result.Caption) {
-			assert.Equal(t, "A tabby cat with a white chest stares upward.", resp.Result.Caption.Text)
-		}
+		assert.Nil(t, resp.Result.Caption)
 	})
 }
 
@@ -428,6 +428,45 @@ func TestPerformApiRequestResponseLimit(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "exceeds the maximum size")
+}
+
+func TestParseOllamaLabels(t *testing.T) {
+	t.Run("Object", func(t *testing.T) {
+		labels, err := parseOllamaLabels(`{"labels":[{"name":"cat","confidence":0.9,"topicality":0.8}]}`)
+		assert.NoError(t, err)
+		if assert.Len(t, labels, 1) {
+			assert.Equal(t, "cat", labels[0].Name)
+		}
+	})
+	t.Run("Empty", func(t *testing.T) {
+		labels, err := parseOllamaLabels("")
+		assert.NoError(t, err)
+		assert.Empty(t, labels)
+	})
+	t.Run("BareNumber", func(t *testing.T) {
+		// Some models emit a bare number instead of the expected labels object;
+		// this must not surface as an unmarshal error or noisy warn.
+		labels, err := parseOllamaLabels("0.8")
+		assert.NoError(t, err)
+		assert.Empty(t, labels)
+	})
+	t.Run("BareInteger", func(t *testing.T) {
+		labels, err := parseOllamaLabels("5")
+		assert.NoError(t, err)
+		assert.Empty(t, labels)
+	})
+	t.Run("Boolean", func(t *testing.T) {
+		labels, err := parseOllamaLabels("true")
+		assert.NoError(t, err)
+		assert.Empty(t, labels)
+	})
+	t.Run("MarkdownFencedObject", func(t *testing.T) {
+		labels, err := parseOllamaLabels("```json\n{\"labels\":[{\"name\":\"dog\",\"confidence\":0.7,\"topicality\":0.6}]}\n```")
+		assert.NoError(t, err)
+		if assert.Len(t, labels, 1) {
+			assert.Equal(t, "dog", labels[0].Name)
+		}
+	})
 }
 
 func TestPerformApiRequestVisionStatus(t *testing.T) {
@@ -892,4 +931,60 @@ func TestTransportErrorQuery(t *testing.T) {
 	require.Len(t, systemHook.AllEntries(), 1)
 	assert.Contains(t, systemHook.LastEntry().Message, "fn.example.net/api?***")
 	assert.NotContains(t, systemHook.LastEntry().Message, "abc123")
+}
+
+// TestPerformVisionRequest checks the retry-without-thinking behavior for Vision API requests.
+func TestPerformVisionRequest(t *testing.T) {
+	t.Run("RetriesWhenThinkingEnabledAndPayloadMissing", func(t *testing.T) {
+		apiRequest := &ApiRequest{Think: "true"}
+		calls := 0
+		perform := func(a *ApiRequest) (*ApiResponse, error) {
+			calls++
+			if calls == 1 {
+				return &ApiResponse{}, nil
+			}
+			return &ApiResponse{Result: ApiResult{Caption: &CaptionResult{Text: "A cat."}}}, nil
+		}
+		hasPayload := func(r *ApiResponse) bool { return r.Result.Caption != nil }
+
+		response, err := performVisionRequest(apiRequest, "caption", perform, hasPayload)
+		assert.NoError(t, err)
+		assert.Equal(t, 2, calls)
+		assert.Equal(t, "false", apiRequest.Think)
+		assert.NotNil(t, response)
+		assert.NotNil(t, response.Result.Caption)
+		assert.Equal(t, "A cat.", response.Result.Caption.Text)
+	})
+	t.Run("SkipsRetryWhenPayloadPresent", func(t *testing.T) {
+		apiRequest := &ApiRequest{Think: "true"}
+		calls := 0
+		perform := func(a *ApiRequest) (*ApiResponse, error) {
+			calls++
+			return &ApiResponse{Result: ApiResult{Caption: &CaptionResult{Text: "A cat."}}}, nil
+		}
+		hasPayload := func(r *ApiResponse) bool { return r.Result.Caption != nil }
+
+		response, err := performVisionRequest(apiRequest, "caption", perform, hasPayload)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, "true", apiRequest.Think)
+		assert.NotNil(t, response)
+		assert.NotNil(t, response.Result.Caption)
+	})
+	t.Run("SkipsRetryWhenThinkingDisabled", func(t *testing.T) {
+		apiRequest := &ApiRequest{Think: "false"}
+		calls := 0
+		perform := func(a *ApiRequest) (*ApiResponse, error) {
+			calls++
+			return &ApiResponse{}, nil
+		}
+		hasPayload := func(r *ApiResponse) bool { return r.Result.Caption != nil }
+
+		response, err := performVisionRequest(apiRequest, "caption", perform, hasPayload)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, "false", apiRequest.Think)
+		assert.NotNil(t, response)
+		assert.Nil(t, response.Result.Caption)
+	})
 }

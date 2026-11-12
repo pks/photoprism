@@ -108,7 +108,11 @@ func labelsInternal(images Files, mediaSrc media.Src, labelSrc entity.Src) (resu
 
 			apiRequest.WriteLog()
 
-			if apiResponse, err = PerformApiRequest(apiRequest, uri, method, model.EndpointKey()); err != nil {
+			perform := func(a *ApiRequest) (*ApiResponse, error) {
+				return PerformApiRequest(a, uri, method, model.EndpointKey())
+			}
+			apiResponse, err = performVisionRequest(apiRequest, "labels", perform, func(r *ApiResponse) bool { return len(r.Result.Labels) > 0 })
+			if err != nil {
 				return result, err
 			}
 

@@ -62,9 +62,14 @@ func captionInternal(images Files, mediaSrc media.Src) (result *CaptionResult, m
 
 			apiRequest.WriteLog()
 
-			if apiResponse, err = PerformApiRequest(apiRequest, uri, method, model.EndpointKey()); err != nil {
+			perform := func(a *ApiRequest) (*ApiResponse, error) {
+				return PerformApiRequest(a, uri, method, model.EndpointKey())
+			}
+			apiResponse, err = performVisionRequest(apiRequest, "caption", perform, func(r *ApiResponse) bool { return r.Result.Caption != nil })
+			if err != nil {
 				return result, model, err
-			} else if apiResponse.Result.Caption == nil {
+			}
+			if apiResponse.Result.Caption == nil {
 				return result, model, errors.New("invalid caption model response")
 			}
 
