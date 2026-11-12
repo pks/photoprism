@@ -2,7 +2,9 @@ package vision
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -12,6 +14,9 @@ import (
 	"github.com/photoprism/photoprism/pkg/http/scheme"
 	"github.com/photoprism/photoprism/pkg/media"
 )
+
+// thinkTagRegexp matches complete <think>...</think> blocks, including newlines.
+var thinkTagRegexp = regexp.MustCompile(`(?si)<think>.*?</think>`)
 
 type ollamaDefaults struct{}
 
@@ -149,6 +154,20 @@ func (ollamaBuilder) Build(ctx context.Context, model *Model, files Files, media
 		_, req.Model, req.Version = model.GetModel()
 	}
 
+	// Attach the JSON schema for constrained generation only when
+	// StructuredOutput is explicitly enabled — not all models support it.
+	// Ollama places the schema in the "format" field as an object; the
+	// ApiRequest.JSON() method handles the serialisation.
+	if opts := model.GetOptions(); opts != nil && opts.StructuredOutput {
+		if schema := strings.TrimSpace(model.SchemaTemplate()); schema != "" {
+			if raw := json.RawMessage(schema); json.Valid(raw) {
+				req.Schema = raw
+			} else {
+				log.Warnf("vision: invalid Ollama schema template (not valid JSON)")
+			}
+		}
+	}
+
 	return req, nil
 }
 
@@ -180,9 +199,15 @@ func (ollamaParser) Parse(ctx context.Context, req *ApiRequest, raw []byte, stat
 
 	parsedLabels := len(response.Result.Labels) > 0
 
-	// Qwen3-VL models stream their JSON payload in the "Thinking" field.
-	fallbackResponse := strings.TrimSpace(stripReasoningBlock(ollamaResp.Response))
-	fallbackThinking := strings.TrimSpace(ollamaResp.Thinking)
+	// Strip <think>...</think> blocks that some models (e.g. DeepSeek-R1) emit
+	// inline in the Response field so reasoning tokens do not end up in captions.
+	fallbackResponse := stripReasoningBlock(strings.TrimSpace(ollamaResp.Response))
+
+	// Qwen3-VL models stream their JSON labels payload in the Thinking field.
+	// Use it only for the JSON parse path; never as a plain-text caption so that
+	// raw reasoning content from thinking models (gemma4, qwen3.5, etc.) cannot
+	// leak into captions when the Response field is empty.
+	fallbackThinking := stripReasoningBlock(strings.TrimSpace(ollamaResp.Thinking))
 
 	fallbackJSON := fallbackResponse
 	if fallbackJSON == "" {
@@ -190,9 +215,6 @@ func (ollamaParser) Parse(ctx context.Context, req *ApiRequest, raw []byte, stat
 	}
 
 	fallbackCaption := fallbackResponse
-	if fallbackCaption == "" {
-		fallbackCaption = fallbackThinking
-	}
 
 	if !parsedLabels && fallbackJSON != "" && (req.Format == FormatJSON || strings.HasPrefix(fallbackJSON, "{")) {
 		if labels, parseErr := parseOllamaLabels(fallbackJSON); parseErr != nil {
@@ -243,25 +265,21 @@ func (ollamaParser) Parse(ctx context.Context, req *ApiRequest, raw []byte, stat
 	return response, nil
 }
 
-// stripReasoningBlock removes a single leading, well-delimited <think>...</think> block from s and
-// returns the trimmed remainder. It is a defensive fallback for thinking-capable models that ignore
-// the think=false hint and emit tagged reasoning inline; untagged text and an unterminated opening tag
-// are left unchanged so a legitimate caption is never truncated.
+// stripReasoningBlock removes <think>... blocks from model response text, including inline and
+// repeated blocks. A tag left open at the end of the response is dropped as well, since such a
+// response carries no caption at all and the caller retries without thinking.
 func stripReasoningBlock(s string) string {
-	trimmed := strings.TrimSpace(s)
-
-	const openTag = "<think>"
-
-	if len(trimmed) < len(openTag) || !strings.EqualFold(trimmed[:len(openTag)], openTag) {
+	if !strings.Contains(strings.ToLower(s), "<think>") {
 		return s
 	}
 
-	end := strings.Index(strings.ToLower(trimmed), "</think>")
-	if end < 0 {
-		return s
+	result := thinkTagRegexp.ReplaceAllString(s, "")
+
+	if idx := strings.Index(strings.ToLower(result), "<think>"); idx >= 0 {
+		result = result[:idx]
 	}
 
-	return strings.TrimSpace(trimmed[end+len("</think>"):])
+	return strings.TrimSpace(result)
 }
 
 func convertOllamaLabels(payload []ollama.LabelPayload) []LabelResult {

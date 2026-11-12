@@ -20,6 +20,31 @@ import (
 	"github.com/photoprism/photoprism/pkg/media"
 )
 
+func TestStripReasoningBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"UntaggedUnchanged", "The user wants a concise description of the image.", "The user wants a concise description of the image."},
+		{"LeadingBlock", "<think>reasoning here</think>Actual caption.", "Actual caption."},
+		{"CaseInsensitive", "<THINK>reasoning</THINK>\n  Caption text.", "Caption text."},
+		{"MultilineBlock", "<think>\nmultiline\nreasoning\n</think>\nThe caption.", "The caption."},
+		{"InlineBlock", "before<think>mid</think>after", "beforeafter"},
+		{"RepeatedBlocks", "<think>first</think> middle <think>second</think> end", "middle  end"},
+		{"UnterminatedBlock", "<think>reasoning without a close tag", ""},
+		{"Empty", "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripReasoningBlock(tc.in); got != tc.want {
+				t.Fatalf("stripReasoningBlock(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRegisterOllamaEngineDefaults(t *testing.T) {
 	original := os.Getenv(ollama.APIKeyEnv)
 	originalCaptionModel := CaptionModel.Clone()
@@ -230,7 +255,9 @@ func TestOllamaParserFallbacks(t *testing.T) {
 			t.Fatalf("expected cat label, got %+v", resp.Result.Labels)
 		}
 	})
-	t.Run("CaptionFromThinkingField", func(t *testing.T) {
+	t.Run("ThinkingFieldAloneProducesNoCaption", func(t *testing.T) {
+		// The Thinking field contains reasoning tokens, not the model's answer.
+		// When Response is empty, no caption should be produced.
 		req := &ApiRequest{}
 		payload := ollama.Response{
 			Response: "",
@@ -247,11 +274,8 @@ func TestOllamaParserFallbacks(t *testing.T) {
 			t.Fatalf("parse failed: %v", err)
 		}
 
-		if resp.Result.Caption == nil {
-			t.Fatal("expected caption result")
-		}
-		if resp.Result.Caption.Text != "A tabby cat with a white chest stares upward." {
-			t.Fatalf("unexpected caption: %q", resp.Result.Caption.Text)
+		if resp.Result.Caption != nil {
+			t.Fatalf("expected no caption from thinking-only response, got %q", resp.Result.Caption.Text)
 		}
 	})
 	t.Run("CaptionPrefersResponseOverThinking", func(t *testing.T) {
@@ -278,6 +302,29 @@ func TestOllamaParserFallbacks(t *testing.T) {
 			t.Fatalf("expected response field caption, got %q", resp.Result.Caption.Text)
 		}
 	})
+	t.Run("CaptionStripsInlineThinkTags", func(t *testing.T) {
+		req := &ApiRequest{}
+		payload := ollama.Response{
+			Response: "<think>\nLet me analyze this image carefully.\n</think>\nA tabby cat rests on a sun-lit windowsill.",
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		parser := ollamaParser{}
+		resp, err := parser.Parse(context.Background(), req, raw, 200)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+
+		if resp.Result.Caption == nil {
+			t.Fatal("expected caption result")
+		}
+		if resp.Result.Caption.Text != "A tabby cat rests on a sun-lit windowsill." {
+			t.Fatalf("expected stripped caption, got %q", resp.Result.Caption.Text)
+		}
+	})
 	t.Run("StripsLeadingReasoningBlock", func(t *testing.T) {
 		req := &ApiRequest{}
 		payload := ollama.Response{
@@ -299,6 +346,48 @@ func TestOllamaParserFallbacks(t *testing.T) {
 		}
 		if resp.Result.Caption.Text != "A tabby cat stares upward." {
 			t.Fatalf("expected reasoning block to be stripped, got %q", resp.Result.Caption.Text)
+		}
+	})
+	t.Run("ThinkTagsInThinkingFieldProduceNoCaption", func(t *testing.T) {
+		// Even after stripping <think> tags, the Thinking field must not become a caption.
+		req := &ApiRequest{}
+		payload := ollama.Response{
+			Response: "",
+			Thinking: "<think>\nLet me analyze this image.\n</think>\nA tabby cat rests on a sun-lit windowsill.",
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		parser := ollamaParser{}
+		resp, err := parser.Parse(context.Background(), req, raw, 200)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+
+		if resp.Result.Caption != nil {
+			t.Fatalf("expected no caption from thinking-only response, got %q", resp.Result.Caption.Text)
+		}
+	})
+	t.Run("CaptionStripsUnclosedThinkTag", func(t *testing.T) {
+		req := &ApiRequest{}
+		payload := ollama.Response{
+			Response: "<think>\nThis is reasoning that was never closed...",
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		parser := ollamaParser{}
+		resp, err := parser.Parse(context.Background(), req, raw, 200)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+
+		if resp.Result.Caption != nil {
+			t.Fatalf("expected no caption from unclosed think tag, got %q", resp.Result.Caption.Text)
 		}
 	})
 }
@@ -502,27 +591,6 @@ func TestOllamaParserInvalidLabelsOnce(t *testing.T) {
 		parse(t, "gemma3:27b", invalid)
 		assert.Len(t, ollamaFailureWarnings(logHook), 2)
 	})
-}
-
-func TestStripReasoningBlock(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"LeadingBlock", "<think>reasoning here</think>Actual caption.", "Actual caption."},
-		{"CaseInsensitive", "<THINK>reasoning</THINK>\n  Caption text.", "Caption text."},
-		{"UntaggedUnchanged", "The user wants a concise description of the image.", "The user wants a concise description of the image."},
-		{"UnterminatedUnchanged", "<think>reasoning without a close tag and no caption", "<think>reasoning without a close tag and no caption"},
-		{"Empty", "", ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := stripReasoningBlock(tc.in); got != tc.want {
-				t.Fatalf("stripReasoningBlock(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
 }
 
 func TestOllamaParserNormalizeModes(t *testing.T) {
