@@ -125,6 +125,7 @@ The model `Options` adjust model parameters such as temperature, top-p, and sche
 | `NumPredict`       | Ollama         | engine default      | Ollama-specific max output tokens; synonymous intent with `MaxOutputTokens`.                      |
 | `MaxOutputTokens`  | Ollama, OpenAI | engine default      | Upper bound on generated tokens; adapters raise low values to defaults.                           |
 | `ForceJson`        | Ollama, OpenAI | engine default      | Forces structured output when enabled.                                                            |
+| `StructuredOutput` | Ollama         | `false`             | Sends the model schema as an object in the `format` field for constrained generation; needs a schema template. |
 | `SchemaVersion`    | Ollama, OpenAI | derived from schema | Override when coordinating schema migrations.                                                     |
 | `CombineOutputs`   | OpenAI         | engine default      | Controls whether multi-output models combine results automatically.                               |
 | `Detail`           | OpenAI         | engine default      | Controls OpenAI vision detail level (`low`, `high`, `auto`).                                      |
