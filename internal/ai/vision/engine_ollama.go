@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/photoprism/photoprism/internal/ai/vision/ollama"
+	"github.com/photoprism/photoprism/internal/ai/vision/schema"
 	"github.com/photoprism/photoprism/internal/entity"
 	"github.com/photoprism/photoprism/pkg/clean"
 	"github.com/photoprism/photoprism/pkg/http/scheme"
@@ -154,21 +155,33 @@ func (ollamaBuilder) Build(ctx context.Context, model *Model, files Files, media
 		_, req.Model, req.Version = model.GetModel()
 	}
 
-	// Attach the JSON schema for constrained generation only when
-	// StructuredOutput is explicitly enabled — not all models support it.
-	// Ollama places the schema in the "format" field as an object; the
-	// ApiRequest.JSON() method handles the serialisation.
+	// Attach a JSON Schema for constrained generation only when StructuredOutput is
+	// explicitly enabled — not every model supports it. Ollama expects the schema as an
+	// object in the "format" field; ApiRequest.JSON() handles the serialisation.
 	if opts := model.GetOptions(); opts != nil && opts.StructuredOutput {
-		if schema := strings.TrimSpace(model.SchemaTemplate()); schema != "" {
-			if raw := json.RawMessage(schema); json.Valid(raw) {
+		if raw := structuredSchema(model); len(raw) > 0 {
+			if json.Valid(raw) {
 				req.Schema = raw
 			} else {
-				log.Warnf("vision: invalid Ollama schema template (not valid JSON)")
+				log.Warnf("vision: %s (invalid structured output schema)", clean.Log(model.Name))
 			}
 		}
 	}
 
 	return req, nil
+}
+
+// structuredSchema returns the JSON Schema used for constrained generation, or nil for
+// model types without a schema.
+func structuredSchema(model *Model) json.RawMessage {
+	switch model.Type {
+	case ModelTypeLabels:
+		return schema.LabelsJsonSchema(model.PromptContains("nsfw"))
+	case ModelTypeCaption:
+		return schema.CaptionJsonSchema()
+	default:
+		return nil
+	}
 }
 
 // ollamaInvalidLabels holds the models whose invalid labels were logged until labels parse again.
