@@ -1,13 +1,15 @@
 ## PhotoPrism — Vision Schema Reference
 
-**Last Updated:** October 1, 2026
+**Last Updated:** November 12, 2026
 
 ### Overview
 
-This package contains the canonical label response specifications used by PhotoPrism’s external vision engines. It exposes two helpers:
+This package contains the canonical label and caption response specifications used by PhotoPrism’s external vision engines. It exposes four helpers:
 
 - `LabelsJsonSchema(nsfw bool)` — returns a JSON **Schema** document tailored for OpenAI Responses requests, enabling strict validation of structured outputs.
 - `LabelsJson(nsfw bool)` — returns a literal JSON **sample** that Ollama-style models can mirror when they only support prompt-enforced structures.
+- `CaptionJsonSchema()` — returns a JSON **Schema** constraining caption responses as `{"caption": {"text": "…"}}` for engines that accept a schema in the `format` field.
+- `CaptionJson()` — returns the matching literal caption **sample** for prompt-only models.
 
 Both helpers build on the same field set (`name`, `confidence`, `topicality`, and optional NSFW flags) so downstream parsing logic (`LabelResult`) can remain engine-agnostic.
 

@@ -103,6 +103,8 @@ Phrase mode pairs with a system prompt that does not demand single-word nouns �
 
 The model `Options` adjust model parameters such as temperature, top-p, and schema constraints when using [Ollama](ollama/README.md) or [OpenAI](openai/README.md). Rows are ordered exactly as defined in `vision/model_options.go`.
 
+> **Captions are a single string.** PhotoPrism stores one caption per photo (`photos.PhotoCaption`, 4096 characters), and structured payloads are read as `{"caption": {"text": "…"}}`. A model returning several languages packs them into that one string: every remaining JSON value is joined as `Name: text`, one per line, with keys title-cased so a bilingual payload reads as `English: …` followed by `German: …`. Ask for a single language in the model `Prompt` (for example `Respond in German.`) when captions should read cleanly in the details view and search.
+
 | Option             | Engines        | Default             | Description                                                                                       |
 |:-------------------|:---------------|:--------------------|:--------------------------------------------------------------------------------------------------|
 | `Temperature`      | Ollama, OpenAI | engine default      | Controls randomness with a value between `0.01` and `2.0`; not used for OpenAI's GPT-5 and GPT-6. |
@@ -125,7 +127,7 @@ The model `Options` adjust model parameters such as temperature, top-p, and sche
 | `NumPredict`       | Ollama         | engine default      | Ollama-specific max output tokens; synonymous intent with `MaxOutputTokens`.                      |
 | `MaxOutputTokens`  | Ollama, OpenAI | engine default      | Upper bound on generated tokens; adapters raise low values to defaults.                           |
 | `ForceJson`        | Ollama, OpenAI | engine default      | Forces structured output when enabled.                                                            |
-| `StructuredOutput` | Ollama         | `false`             | Sends the model schema as an object in the `format` field for constrained generation; needs a schema template. |
+| `StructuredOutput` | Ollama         | `false`             | Sends a JSON Schema as an object in the `format` field for constrained generation; labels and captions use the built-in schemas. |
 | `SchemaVersion`    | Ollama, OpenAI | derived from schema | Override when coordinating schema migrations.                                                     |
 | `CombineOutputs`   | OpenAI         | engine default      | Controls whether multi-output models combine results automatically.                               |
 | `Detail`           | OpenAI         | engine default      | Controls OpenAI vision detail level (`low`, `high`, `auto`).                                      |

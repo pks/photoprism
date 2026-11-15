@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/photoprism/photoprism/internal/ai/vision/ollama"
+	"github.com/photoprism/photoprism/internal/ai/vision/schema"
 	"github.com/photoprism/photoprism/pkg/fs"
 	"github.com/photoprism/photoprism/pkg/http/scheme"
 	"github.com/photoprism/photoprism/pkg/media"
@@ -40,6 +41,79 @@ func TestStripReasoningBlock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := stripReasoningBlock(tc.in); got != tc.want {
 				t.Fatalf("stripReasoningBlock(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStructuredSchema(t *testing.T) {
+	t.Run("ModelSchemaWins", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Schema: `{"type":"object","properties":{"english":{"type":"string"},"german":{"type":"string"}},"required":["english","german"]}`}
+
+		raw := structuredSchema(model)
+
+		assert.JSONEq(t, `{"type":"object","properties":{"english":{"type":"string"},"german":{"type":"string"}},"required":["english","german"]}`, string(raw))
+	})
+	t.Run("SampleDocumentIgnored", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Schema: `{"caption":{"text":"A cat."}}`}
+
+		assert.JSONEq(t, string(schema.CaptionJsonSchema()), string(structuredSchema(model)))
+	})
+	t.Run("CaptionDefault", func(t *testing.T) {
+		assert.JSONEq(t, string(schema.CaptionJsonSchema()), string(structuredSchema(&Model{Type: ModelTypeCaption})))
+	})
+	t.Run("LabelsDefault", func(t *testing.T) {
+		assert.JSONEq(t, string(schema.LabelsJsonSchema(false)), string(structuredSchema(&Model{Type: ModelTypeLabels})))
+	})
+	t.Run("UnsupportedType", func(t *testing.T) {
+		assert.Nil(t, structuredSchema(&Model{Type: ModelTypeFace}))
+	})
+}
+
+func TestIsJsonSchema(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"Schema", `{"type":"object","properties":{"english":{"type":"string"}}}`, true},
+		{"PropertiesOnly", `{"properties":{"text":{"type":"string"}}}`, true},
+		{"SamplePayload", `{"caption":{"text":"A cat."}}`, false},
+		{"Array", `["english","german"]`, false},
+		{"Invalid", "not json", false},
+		{"Empty", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isJsonSchema(tc.in); got != tc.want {
+				t.Fatalf("isJsonSchema(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCaptionTextFromJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"CaptionObject", `{"caption":{"text":"A cat.","confidence":0.9}}`, "A cat."},
+		{"TextField", `{"text":"A cat."}`, "A cat."},
+		{"DescriptionField", `{"description":"A cat."}`, "A cat."},
+		{"PlainText", "A cat.", ""},
+		{"Empty", "", ""},
+		{"NoTextFields", `{"confidence":0.9}`, ""},
+		{"MultipleLanguages", `{"english":"A cat.","german":"Eine Katze."}`, "English: A cat.\nGerman: Eine Katze."},
+		{"SnakeCaseKey", `{"alt_text":"A cat on a mat"}`, "Alt_text: A cat on a mat"},
+		{"CodeFence", "```json\n{\"text\":\"A cat.\"}\n```", "A cat."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := captionTextFromJSON(tc.in); got != tc.want {
+				t.Fatalf("captionTextFromJSON(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -323,6 +397,49 @@ func TestOllamaParserFallbacks(t *testing.T) {
 		}
 		if resp.Result.Caption.Text != "A tabby cat rests on a sun-lit windowsill." {
 			t.Fatalf("expected stripped caption, got %q", resp.Result.Caption.Text)
+		}
+	})
+	t.Run("StructuredCaptionObject", func(t *testing.T) {
+		req := &ApiRequest{}
+		payload := ollama.Response{
+			Response: `{"caption":{"text":"A tabby cat stares upward.","confidence":0.91}}`,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		parser := ollamaParser{}
+		resp, err := parser.Parse(context.Background(), req, raw, 200)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+
+		if resp.Result.Caption == nil {
+			t.Fatal("expected caption result")
+		}
+		if resp.Result.Caption.Text != "A tabby cat stares upward." {
+			t.Fatalf("expected caption from structured payload, got %q", resp.Result.Caption.Text)
+		}
+	})
+	t.Run("CaptionPayloadWithoutTextProducesNoCaption", func(t *testing.T) {
+		req := &ApiRequest{}
+		payload := ollama.Response{
+			Response: `{"confidence":0.91}`,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		parser := ollamaParser{}
+		resp, err := parser.Parse(context.Background(), req, raw, 200)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+
+		if resp.Result.Caption != nil {
+			t.Fatalf("expected no caption, got %q", resp.Result.Caption.Text)
 		}
 	})
 	t.Run("StripsLeadingReasoningBlock", func(t *testing.T) {
