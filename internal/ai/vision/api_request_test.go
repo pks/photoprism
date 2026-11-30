@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApiRequestWriteLogRedactsBase64(t *testing.T) {
@@ -74,6 +76,85 @@ func TestApiRequestWriteLogRedactsBase64(t *testing.T) {
 	if !strings.Contains(output, "https://example.test/image.jpg") {
 		t.Errorf("expected https url to remain unchanged: %s", output)
 	}
+}
+
+func TestApiRequestJSONOllamaStructuredOutput(t *testing.T) {
+	t.Run("SchemaMovedToFormatField", func(t *testing.T) {
+		req := &ApiRequest{
+			Model:          "qwen3-vl:8b",
+			Format:         FormatJSON,
+			ResponseFormat: ApiFormatOllama,
+			Schema:         json.RawMessage(`{"type":"object","properties":{"labels":{"type":"array"}}}`),
+		}
+
+		data, err := req.JSON()
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(data, &payload))
+
+		if _, isObj := payload["format"].(map[string]any); !isObj {
+			t.Fatalf("expected format to be a JSON object, got %T: %v", payload["format"], payload["format"])
+		}
+
+		if _, hasSchema := payload["schema"]; hasSchema {
+			t.Fatalf("expected schema field to be removed from payload, got: %s", string(data))
+		}
+	})
+
+	t.Run("ThinkKeptAlongSchema", func(t *testing.T) {
+		req := &ApiRequest{
+			Model:          "qwen3-vl:8b",
+			Think:          "true",
+			ResponseFormat: ApiFormatOllama,
+			Schema:         json.RawMessage(`{"type":"object"}`),
+		}
+
+		data, err := req.JSON()
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(data, &payload))
+
+		assert.Equal(t, true, payload["think"])
+		assert.Equal(t, map[string]any{"type": "object"}, payload["format"])
+	})
+
+	t.Run("NoSchemaKeepsStringFormat", func(t *testing.T) {
+		req := &ApiRequest{
+			Model:          "qwen3-vl:8b",
+			Format:         FormatJSON,
+			ResponseFormat: ApiFormatOllama,
+		}
+
+		data, err := req.JSON()
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(data, &payload))
+
+		if got, ok := payload["format"].(string); !ok || got != FormatJSON {
+			t.Fatalf("expected format=%q string, got %#v", FormatJSON, payload["format"])
+		}
+	})
+
+	t.Run("OtherEnginesKeepSchemaField", func(t *testing.T) {
+		req := &ApiRequest{
+			Model:          "vision-model",
+			Format:         FormatJSON,
+			ResponseFormat: ApiFormatVision,
+			Schema:         json.RawMessage(`{"type":"object"}`),
+		}
+
+		data, err := req.JSON()
+		require.NoError(t, err)
+
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(data, &payload))
+
+		assert.Equal(t, FormatJSON, payload["format"])
+		assert.Equal(t, map[string]any{"type": "object"}, payload["schema"])
+	})
 }
 
 func TestApiRequestJSONThinkOmitempty(t *testing.T) {

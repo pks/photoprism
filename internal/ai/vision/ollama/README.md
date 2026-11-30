@@ -1,6 +1,6 @@
 ## PhotoPrism — Ollama Engine Integration
 
-**Last Updated:** October 8, 2026
+**Last Updated:** November 30, 2026
 
 ### Overview
 
@@ -165,6 +165,7 @@ Guidelines:
 - Place new entries after the default local models so they take precedence while local label and NSFW models remain as fallbacks.
 - Always specify the exact Ollama tag (`model:version`) so upgrades are deliberate.
 - `Service.Think` defaults to `"false"` for the Ollama engine (reasoning off) and is sent whenever non-empty. Keep it quoted (for example `"false"`, `"true"`, or `"low"`) so YAML preserves it as a string; PhotoPrism serializes `"true"` / `"false"` as JSON booleans for Ollama compatibility. Set `Service.Think: "true"` to re-enable reasoning for a model that benefits from it.
+- `Options.StructuredOutput: true` sends a JSON Schema as an object in the `format` field, so supporting models generate constrained output instead of imitating it — the label schema for `Type: labels` and `{"caption":{"text":…}}` for `Type: caption`. Add a model-level `Schema` with a JSON Schema to use your own shape instead of the built-in one. It stays off by default because some models reject schema formats, so enable it per model and check the indexed results.
 - Model support is not universal: `think:true` may fail on models that do not implement reasoning, and `think:false` can still yield empty `response` fields on some reasoning-capable models (which then stream their JSON via the `thinking` field — the parser handles this).
 - Keep option flags before positional arguments in CLI snippets (`photoprism vision run -m labels --count 1`).
 - If you proxy requests (e.g., through Traefik), set `Service.Key` to the token (the client adds the `Bearer` prefix) and configure the proxy to inject/validate it.

@@ -255,7 +255,12 @@ func (r *ApiRequest) JSON() ([]byte, error) {
 	// Normalize "true"/"false" to JSON booleans so Ollama accepts think values
 	// configured as strings while still supporting string levels like "low".
 	normalizedThink, hasThink := normalizeThinkValue(r.Think)
-	if !hasThink {
+
+	// Ollama structured output expects the JSON Schema as an object in the "format"
+	// field instead of the string "json", which needs a payload rewrite.
+	hasSchemaFormat := r.ResponseFormat == ApiFormatOllama && len(r.Schema) > 0
+
+	if !hasThink && !hasSchemaFormat {
 		return data, nil
 	}
 
@@ -265,7 +270,19 @@ func (r *ApiRequest) JSON() ([]byte, error) {
 		return nil, err
 	}
 
-	payload["think"] = normalizedThink
+	if hasThink {
+		payload["think"] = normalizedThink
+	}
+
+	if hasSchemaFormat {
+		var schemaObj any
+
+		if err := json.Unmarshal(r.Schema, &schemaObj); err == nil {
+			payload["format"] = schemaObj
+		}
+
+		delete(payload, "schema")
+	}
 
 	return json.Marshal(payload)
 }

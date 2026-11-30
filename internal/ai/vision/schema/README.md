@@ -1,13 +1,14 @@
 ## PhotoPrism — Vision Schema Reference
 
-**Last Updated:** October 1, 2026
+**Last Updated:** November 30, 2026
 
 ### Overview
 
-This package contains the canonical label response specifications used by PhotoPrism’s external vision engines. It exposes two helpers:
+This package contains the canonical label and caption response specifications used by PhotoPrism’s external vision engines. It exposes three helpers:
 
 - `LabelsJsonSchema(nsfw bool)` — returns a JSON **Schema** document tailored for OpenAI Responses requests, enabling strict validation of structured outputs.
 - `LabelsJson(nsfw bool)` — returns a literal JSON **sample** that Ollama-style models can mirror when they only support prompt-enforced structures.
+- `CaptionJsonSchema()` — returns a JSON **Schema** constraining caption responses as `{"caption": {"text": "…"}}` for engines that accept a schema in the `format` field, sent when `Options.StructuredOutput: true` is set.
 
 Both helpers build on the same field set (`name`, `confidence`, `topicality`, and optional NSFW flags) so downstream parsing logic (`LabelResult`) can remain engine-agnostic.
 
@@ -19,8 +20,9 @@ Both helpers build on the same field set (`name`, `confidence`, `topicality`, an
 | `LabelsJsonSchema(true)`  | OpenAI (labels + NSFW)   | JSON Schema Draft with additional boolean/float fields | Strong: same enforcement plus required NSFW fields.                                 | When `DetectNSFWLabels` (gated on `PHOTOPRISM_DETECT_NSFW=true && PHOTOPRISM_NSFW_MODEL=labels`) or NSFW-specific prompts are active and the model must emit `nsfw` + `nsfw_confidence`. |
 | `LabelsJson(false)`       | Ollama (standard labels) | Plain JSON example                                     | Soft: model is nudged to mimic the structure through prompt instructions.           | When running self-hosted Ollama models that support “JSON mode” but do not consume JSON Schema definitions.                                                                              |
 | `LabelsJson(true)`        | Ollama (labels + NSFW)   | Plain JSON example with NSFW keys                      | Soft: prompts describe the required keys; the adapter validates after parsing.      | When Ollama prompts mention NSFW scoring or PhotoPrism sets `DetectNSFWLabels=true`.                                                                                                     |
+| `CaptionJsonSchema()`     | Ollama (`StructuredOutput`) | JSON Schema Draft for `{"caption":{"text":…}}`  | Strong: Ollama constrains generation when the schema is sent as an object in `format`. | When `Options.StructuredOutput: true` is set on a caption model. |
 
-**Key technical distinction:** OpenAI’s Responses API accepts a JSON Schema (see `LabelsJsonSchema*`) and guarantees compliance by rejecting invalid responses, while Ollama currently relies on prompt-directed output. For Ollama integrations we provide a representative JSON document (`LabelsJson*`) that models can imitate; PhotoPrism then normalizes and validates the results in Go.
+**Key technical distinction:** OpenAI’s Responses API accepts a JSON Schema (see `LabelsJsonSchema*`) and guarantees compliance by rejecting invalid responses, while Ollama relies on prompt-directed output. For Ollama integrations we provide a representative JSON document (`LabelsJson*`) that models can imitate; PhotoPrism then normalizes and validates the results in Go. With `Options.StructuredOutput: true`, Ollama receives the schema as an object in the `format` field instead of the string `"json"`, so supporting models generate constrained output rather than imitating it.
 
 ### Field Definitions
 
