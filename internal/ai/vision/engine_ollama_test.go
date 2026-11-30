@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/photoprism/photoprism/internal/ai/vision/ollama"
+	"github.com/photoprism/photoprism/internal/ai/vision/schema"
 	"github.com/photoprism/photoprism/pkg/fs"
 	"github.com/photoprism/photoprism/pkg/http/scheme"
 	"github.com/photoprism/photoprism/pkg/media"
@@ -303,6 +304,47 @@ func TestOllamaParserFallbacks(t *testing.T) {
 	})
 }
 
+func TestOllamaParserStructuredCaption(t *testing.T) {
+	parse := func(t *testing.T, response string) *ApiResponse {
+		req := &ApiRequest{Format: FormatJSON}
+		raw, err := json.Marshal(ollama.Response{Response: response})
+		require.NoError(t, err)
+
+		resp, err := ollamaParser{}.Parse(context.Background(), req, raw, 200)
+		require.NoError(t, err)
+
+		return resp
+	}
+
+	t.Run("CaptionObject", func(t *testing.T) {
+		resp := parse(t, `{"caption":{"text":"A tabby cat.","confidence":0.9}}`)
+
+		require.NotNil(t, resp.Result.Caption)
+		assert.Equal(t, "A tabby cat.", resp.Result.Caption.Text)
+		assert.Equal(t, "ollama", resp.Result.Caption.Source)
+	})
+
+	t.Run("MultipleFields", func(t *testing.T) {
+		resp := parse(t, `{"summary":"A tabby cat.","details":"A cat on a mat."}`)
+
+		require.NotNil(t, resp.Result.Caption)
+		assert.Equal(t, "Details: A cat on a mat.\nSummary: A tabby cat.", resp.Result.Caption.Text)
+	})
+
+	t.Run("JsonWithoutText", func(t *testing.T) {
+		resp := parse(t, `{"confidence":0.9}`)
+
+		assert.Nil(t, resp.Result.Caption)
+	})
+
+	t.Run("PlainTextResponse", func(t *testing.T) {
+		resp := parse(t, "A tabby cat staring upward.")
+
+		require.NotNil(t, resp.Result.Caption)
+		assert.Equal(t, "A tabby cat staring upward.", resp.Result.Caption.Text)
+	})
+}
+
 func TestOllamaParserUnavailableStatus(t *testing.T) {
 	t.Run("Gone", func(t *testing.T) {
 		resetServiceFailures(t)
@@ -525,6 +567,79 @@ func TestStripReasoningBlock(t *testing.T) {
 	}
 }
 
+func TestStructuredSchema(t *testing.T) {
+	t.Run("ModelSchemaWins", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Schema: `{"type":"object","properties":{"short":{"type":"string"},"detailed":{"type":"string"}},"required":["short","detailed"]}`}
+
+		raw := structuredSchema(model)
+
+		assert.JSONEq(t, `{"type":"object","properties":{"short":{"type":"string"},"detailed":{"type":"string"}},"required":["short","detailed"]}`, string(raw))
+	})
+	t.Run("SampleDocumentIgnored", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Schema: `{"caption":{"text":"A cat."}}`}
+
+		assert.JSONEq(t, string(schema.CaptionJsonSchema()), string(structuredSchema(model)))
+	})
+	t.Run("CaptionDefault", func(t *testing.T) {
+		assert.JSONEq(t, string(schema.CaptionJsonSchema()), string(structuredSchema(&Model{Type: ModelTypeCaption})))
+	})
+	t.Run("LabelsDefault", func(t *testing.T) {
+		assert.JSONEq(t, string(schema.LabelsJsonSchema(false)), string(structuredSchema(&Model{Type: ModelTypeLabels})))
+	})
+	t.Run("UnsupportedType", func(t *testing.T) {
+		assert.Nil(t, structuredSchema(&Model{Type: ModelTypeFace}))
+	})
+}
+
+func TestIsJsonSchema(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"Schema", `{"type":"object","properties":{"text":{"type":"string"}}}`, true},
+		{"PropertiesOnly", `{"properties":{"text":{"type":"string"}}}`, true},
+		{"SamplePayload", `{"caption":{"text":"A cat."}}`, false},
+		{"Array", `["short","detailed"]`, false},
+		{"Invalid", "not json", false},
+		{"Empty", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isJsonSchema(tc.in); got != tc.want {
+				t.Fatalf("isJsonSchema(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCaptionTextFromJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"CaptionObject", `{"caption":{"text":"A cat.","confidence":0.9}}`, "A cat."},
+		{"TextField", `{"text":"A cat."}`, "A cat."},
+		{"DescriptionField", `{"description":"A cat."}`, "A cat."},
+		{"MultipleFields", `{"summary":"A cat.","details":"A cat on a mat."}`, "Details: A cat on a mat.\nSummary: A cat."},
+		{"SnakeCaseKey", `{"alt_text":"A cat on a mat"}`, "Alt_text: A cat on a mat"},
+		{"CodeFence", "```json\n{\"text\":\"A cat.\"}\n```", "A cat."},
+		{"PlainText", "A cat.", ""},
+		{"NoTextFields", `{"confidence":0.9}`, ""},
+		{"Empty", "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := captionTextFromJSON(tc.in); got != tc.want {
+				t.Fatalf("captionTextFromJSON(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOllamaParserNormalizeModes(t *testing.T) {
 	const payload = `{"labels":[{"name":"ferris wheel","confidence":0.92,"topicality":0.88}]}`
 
@@ -633,4 +748,37 @@ func TestOllamaBuilderBuildModelId(t *testing.T) {
 			assert.Equal(t, "", req.Version)
 		})
 	}
+}
+
+func TestOllamaBuilderStructuredOutput(t *testing.T) {
+	images := Files{fs.Abs("./testdata/face_160x160.jpg")}
+
+	t.Run("SchemaAttachedWhenEnabled", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Name: "qwen3-vl:8b", Options: &ModelOptions{StructuredOutput: true}}
+
+		req, err := ollamaBuilder{}.Build(context.Background(), model, images, media.SrcLocal)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(schema.CaptionJsonSchema()), string(req.Schema))
+	})
+
+	t.Run("CustomSchemaWhenValid", func(t *testing.T) {
+		model := &Model{
+			Type:    ModelTypeLabels,
+			Name:    "qwen3-vl:8b",
+			Schema:  `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`,
+			Options: &ModelOptions{StructuredOutput: true},
+		}
+
+		req, err := ollamaBuilder{}.Build(context.Background(), model, images, media.SrcLocal)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`, string(req.Schema))
+	})
+
+	t.Run("NoSchemaWithoutOption", func(t *testing.T) {
+		model := &Model{Type: ModelTypeCaption, Name: "qwen3-vl:8b"}
+
+		req, err := ollamaBuilder{}.Build(context.Background(), model, images, media.SrcLocal)
+		require.NoError(t, err)
+		assert.Empty(t, req.Schema)
+	})
 }

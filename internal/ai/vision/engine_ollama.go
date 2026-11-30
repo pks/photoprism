@@ -2,11 +2,14 @@ package vision
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/photoprism/photoprism/internal/ai/vision/ollama"
+	"github.com/photoprism/photoprism/internal/ai/vision/schema"
 	"github.com/photoprism/photoprism/internal/entity"
 	"github.com/photoprism/photoprism/pkg/clean"
 	"github.com/photoprism/photoprism/pkg/http/scheme"
@@ -149,7 +152,55 @@ func (ollamaBuilder) Build(ctx context.Context, model *Model, files Files, media
 		_, req.Model, req.Version = model.GetModel()
 	}
 
+	// Attach a JSON Schema for constrained generation only when StructuredOutput is
+	// explicitly enabled, since not every model supports it. Ollama expects the schema
+	// as an object in the "format" field, which ApiRequest.JSON() serializes.
+	if opts := model.GetOptions(); opts != nil && opts.StructuredOutput {
+		if raw := structuredSchema(model); len(raw) > 0 {
+			if json.Valid(raw) {
+				req.Schema = raw
+			} else {
+				log.Warnf("vision: %s (invalid structured output schema)", clean.Log(model.Name))
+			}
+		}
+	}
+
 	return req, nil
+}
+
+// structuredSchema returns the JSON Schema used for constrained generation, or nil for
+// model types without a schema.
+func structuredSchema(model *Model) json.RawMessage {
+	if custom := strings.TrimSpace(model.SchemaTemplate()); isJsonSchema(custom) {
+		return json.RawMessage(custom)
+	}
+
+	switch model.Type {
+	case ModelTypeLabels:
+		return schema.LabelsJsonSchema(model.PromptContains("nsfw"))
+	case ModelTypeCaption:
+		return schema.CaptionJsonSchema()
+	default:
+		return nil
+	}
+}
+
+// isJsonSchema reports whether raw JSON is a JSON Schema rather than a sample payload, so a
+// model-level Schema from vision.yml is not mistaken for an example document.
+func isJsonSchema(raw string) bool {
+	if raw == "" || !json.Valid([]byte(raw)) {
+		return false
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return false
+	}
+
+	_, hasType := obj["type"]
+	_, hasProperties := obj["properties"]
+
+	return hasType || hasProperties
 }
 
 // ollamaInvalidLabels holds the models whose invalid labels were logged until labels parse again.
@@ -233,6 +284,15 @@ func (ollamaParser) Parse(ctx context.Context, req *ApiRequest, raw []byte, stat
 			filtered = append(filtered, response.Result.Labels[i])
 		}
 		response.Result.Labels = filtered
+	} else if captionText := captionTextFromJSON(fallbackCaption); captionText != "" {
+		response.Result.Caption = &CaptionResult{
+			Text:   captionText,
+			Source: entity.SrcOllama,
+		}
+	} else if strings.HasPrefix(fallbackCaption, "{") {
+		// A JSON payload without any text field carries no caption, so report none instead
+		// of storing raw JSON.
+		log.Debugf("vision: ollama response contains no caption text")
 	} else if fallbackCaption != "" {
 		response.Result.Caption = &CaptionResult{
 			Text:   fallbackCaption,
@@ -285,6 +345,70 @@ func convertOllamaLabels(payload []ollama.LabelPayload) []LabelResult {
 	}
 
 	return labels
+}
+
+// captionTextFromJSON extracts caption text from a structured JSON payload, preferring a caption,
+// text, or description field and falling back to the remaining string values as "Name: text".
+func captionTextFromJSON(raw string) string {
+	cleaned := clean.JSON(raw)
+	if cleaned == "" || !strings.HasPrefix(cleaned, "{") {
+		return ""
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
+		return ""
+	}
+
+	for _, key := range []string{"caption", "text", "description"} {
+		if text := jsonStringValue(payload[key]); text != "" {
+			return text
+		}
+	}
+
+	keys := make([]string, 0, len(payload))
+	for key := range payload {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if text := jsonStringValue(payload[key]); text != "" {
+			parts = append(parts, captionLabel(key)+": "+text)
+		}
+	}
+
+	return strings.Join(parts, "\n")
+}
+
+// captionLabel capitalizes a payload key so structured captions read as "Name: text" instead of
+// the raw JSON key.
+func captionLabel(key string) string {
+	key = strings.TrimSpace(key)
+
+	if key == "" {
+		return ""
+	}
+
+	runes := []rune(key)
+
+	return strings.ToUpper(string(runes[0])) + string(runes[1:])
+}
+
+// jsonStringValue returns the text of a JSON value, unwrapping nested caption objects.
+func jsonStringValue(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		if text, ok := v["text"].(string); ok {
+			return strings.TrimSpace(text)
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 func convertOllamaCaption(payload *ollama.CaptionPayload) *CaptionResult {
